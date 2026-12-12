@@ -3,8 +3,8 @@ BEGIN;
 --Debit or credit: the two sides of every entry.
 CREATE TYPE entry_direction AS ENUM ('debit', 'credit');
 
--- An according is anything that holds money : a user's wallet, or a
--- system account, like the bank account that deposit come from.
+-- An account is anything that holds money : a user's wallet, or a
+-- system account, like the bank account that deposit come.
 CREATE TABLE accounts (
     id              uuid            PRIMARY KEY DEFAULT gen_random_uuid(),
     -- the user from the auth service; NULL for system accounts
@@ -43,7 +43,7 @@ CREATE INDEX entries_transaction_id_idx ON entries (transaction_id);
 CREATE INDEX entries_account_id_idx ON entries (account_id);
 
 -- A transaction must have entries, and its debits must equal its credits
--- in every currency. Checked at COMMIT, once for all the entries exist.
+-- in every currency. Checked at COMMIT, once all the entries exist.
 CREATE FUNCTION check_transaction_balanced() RETURNS trigger
 LANGUAGE plpgsql as $$
 DECLARE
