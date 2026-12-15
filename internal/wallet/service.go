@@ -8,6 +8,7 @@ import (
 	"github/arifidris/payments/internal/platform/apperr"
 	"regexp"
 	"strconv"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -106,12 +107,7 @@ func (s *Service) Balance(ctx context.Context, id uuid.UUID) (AccountBalance, er
 // at our bank, and a credit to the wallet, which now owes it to the customer.
 func (s *Service) Deposit(ctx context.Context, walletID uuid.UUID, amount Money) (Transaction, error) {
 	var v apperr.ValidationError
-	switch {
-	case amount.Amount <= 0:
-		v.Add("amount", "must be a positive number of minor units, like 1050 or 10.50")
-	case amount.Amount > MaxAmount:
-		v.Add("amount", fmt.Sprintf("must be at most %d", MaxAmount))
-	}
+	checkAmount(&v, amount.Amount)
 
 	w, err := s.Wallet(ctx, walletID)
 	if err != nil {
@@ -139,6 +135,84 @@ func (s *Service) Deposit(ctx context.Context, walletID uuid.UUID, amount Money)
 			{AccountID: w.ID, Direction: Credit, Amount: amount.Amount, Currency: w.Currency},
 		},
 	})
+}
+
+// checkAmount records a problem in v if amount can't be moved: money moves in
+// positive amounts, up to MaxAmount at a time.
+func checkAmount(v *apperr.ValidationError, amount int64) {
+	switch {
+	case amount <= 0:
+		v.Add("amount", "must be a positive number of minor units, like 1050 for 10.50")
+	case amount > MaxAmount:
+		v.Add("amount", fmt.Sprintf("must be at most %d", MaxAmount))
+	}
+}
+
+// A Transfer is money that moved from one wallet to another.
+type Transfer struct {
+	TransactionID uuid.UUID
+	From, To      uuid.UUID
+	Amount        Money
+	CreatedAt     time.Time
+}
+
+// Transfer money between two wallets in the same currency, as one
+// balanced transaction: a debit to the sender, a credit to the receiver.
+func (s *Service) Transfer(ctx context.Context, fromID, toID string, amount Money) (Transfer, error) {
+	var v apperr.ValidationError
+	checkAmount(&v, amount.Amount)
+	from, err := s.walletField(ctx, &v, "from", fromID)
+	if err != nil {
+		return Transfer{}, err
+	}
+	to, err := s.walletField(ctx, &v, "to", toID)
+	if err != nil {
+		return Transfer{}, err
+	}
+
+	// Compare the wallets only when both exists.
+	if from.ID != uuid.Nil && to.ID != uuid.Nil {
+		switch {
+		case from.ID == to.ID:
+			v.Add("to", "must be a different wallet")
+		case to.Currency != from.Currency:
+			v.Add("to", "must be a "+from.Currency+"wallet, like from")
+		case amount.Currency != from.Currency:
+			v.Add("currency", "must match the wallets' currency, "+from.Currency)
+		}
+	}
+	if err := v.Err(); err != nil {
+		return Transfer{}, err
+	}
+
+	tx, err := s.store.Transfer(ctx, from.ID, to.ID, amount.Amount, amount.Currency)
+	if err != nil {
+		return Transfer{}, err
+	}
+	return Transfer{
+		TransactionID: tx.ID,
+		From:          from.ID,
+		To:            to.ID,
+		Amount:        amount,
+		CreatedAt:     tx.CreatedAt,
+	}, nil
+}
+
+// walletField loads the wallet that a request field names. A malformed or
+// unknown ID is a problem with that field, recorded in v: only unexpected
+// errors are returned
+func (s *Service) walletField(ctx context.Context, v *apperr.ValidationError, field, id string) (Account, error) {
+	wid, err := uuid.Parse(id)
+	if err != nil {
+		v.Add(field, "must be a wallet ID")
+		return Account{}, nil
+	}
+	w, err := s.Wallet(ctx, wid)
+	if errors.Is(err, ErrWalletNotFound) {
+		v.Add(field, "no such wallet")
+		return Account{}, nil
+	}
+	return w, err
 }
 
 // Page sizes for listing entries.
