@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"github/arifidris/payments/internal/platform/config"
 	"github/arifidris/payments/internal/platform/httpx"
+	"github/arifidris/payments/internal/platform/idempotency"
 	"github/arifidris/payments/internal/platform/logging"
 	"github/arifidris/payments/internal/platform/postgres"
+	"github/arifidris/payments/internal/platform/redis"
 	"github/arifidris/payments/internal/wallet"
 	"log/slog"
 	"net/http"
@@ -33,7 +35,7 @@ func main() {
 		Level:   cfg.LogLevel,
 		Format:  cfg.LogFormat,
 	})
-	// COde that logs through the slog package functions gets our logger too.
+	// Code that logs through the slog package functions gets our logger too.
 	slog.SetDefault(logger)
 	logger.Info("starting", "env", cfg.Env, "log_level", cfg.LogLevel.String())
 
@@ -43,6 +45,19 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Info("connected to postgres", "max_conns", pool.Config().MaxConns)
+
+	// Redis is only a cache in front of Postgres. If it's down, we start
+	// anyway, without the cache, and use it as soon as it's back.
+	rdb, err := redis.NewClient(cfg.RedisURL)
+	if err != nil {
+		logger.Error("connect to redis", "err", err)
+		os.Exit(1)
+	}
+	if err := rdb.Ping(context.Background()).Err(); err != nil {
+		logger.Warn("redis unreachable, idempotency keys use postgres only", "err", err)
+	} else {
+		logger.Info("connected to redis")
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -60,7 +75,8 @@ func main() {
 	})
 	// The wallet API, and a JSON 404 for everything else.
 	svc := wallet.NewService(wallet.NewStore(pool))
-	wallet.NewHandler(svc).Register(mux)
+	keys := idempotency.NewStore(pool, rdb)
+	wallet.NewHandler(svc, keys).Register(mux)
 	mux.HandleFunc("/", httpx.NotFound)
 
 	//Server
@@ -71,12 +87,15 @@ func main() {
 			httpx.AccessLog(logger),
 			httpx.Recover(logger),
 		),
-		ReadTimeout: 5 * time.Second,
-		ErrorLog:    slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+		ReadHeaderTimeout: 5 * time.Second,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
 	//Listening for stop signal
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// Forget expired idempotency keys, once an hour.
+	go keys.Cleanup(ctx, time.Hour)
 
 	// Start the server in the background. ListenAndServe doesn't return until the server stops.
 	go func() {
@@ -103,5 +122,6 @@ func main() {
 
 	// Close the pool last: request that were still finishing needed it.
 	pool.Close()
+	rdb.Close()
 	logger.Info("database pool closed")
 }

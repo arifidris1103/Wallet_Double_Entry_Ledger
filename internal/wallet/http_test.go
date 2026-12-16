@@ -3,6 +3,7 @@ package wallet_test
 import (
 	"encoding/json"
 	"fmt"
+	"github/arifidris/payments/internal/platform/idempotency"
 	"github/arifidris/payments/internal/wallet"
 	"net/http"
 	"net/http/httptest"
@@ -13,18 +14,30 @@ import (
 	"github.com/google/uuid"
 )
 
-// newAPI returns the wallet API on the test database, wired up like main does.
+// newAPI returns the wallet API on the test database, wired up like main does,
+// without the Redis cache: Postgres alone must get idempotency right.
 func newAPI(t *testing.T) http.Handler {
 	t.Helper()
+	pool := newPool(t)
+	svc := wallet.NewService(wallet.NewStore(pool))
 	mux := http.NewServeMux()
-	wallet.NewHandler(wallet.NewService(newStore(t))).Register(mux)
+	wallet.NewHandler(svc, idempotency.NewStore(pool, nil)).Register(mux)
 	return mux
 }
 
-// call sends one request to api, and returns the recorded response.
+// call sends one request to api, and returns the recorded response. Each call
+// has a fresh idempotency key, like a new request from a well-behaved client.
 func call(api http.Handler, method, path, body string) *httptest.ResponseRecorder {
+	return callWithKey(api, method, path, uuid.NewString(), body)
+}
+
+// callWithKey sends a request with the idempotency key we pick: the same key
+// again is a retry.
+func callWithKey(api http.Handler, method, path, key, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set(idempotency.KeyHeader, key)
 	rr := httptest.NewRecorder()
-	api.ServeHTTP(rr, httptest.NewRequest(method, path, strings.NewReader(body)))
+	api.ServeHTTP(rr, req)
 	return rr
 }
 
