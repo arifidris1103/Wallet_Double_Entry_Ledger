@@ -147,7 +147,7 @@ func (s *Store) exisiting(ctx context.Context, tx pgx.Tx, k Key) (Response, erro
 	return Response{}, nil
 }
 
-// attempt runs work and completes k, in one databse transaction.
+// attempt runs work and completes k, in one database transaction.
 func (s *Store) attempt(ctx context.Context, k Key, work func(tx pgx.Tx) (Response, error)) (Response, error) {
 	// READ COMMITTED, like the wallet's own transaction: the row locks that
 	// work takes rely on it.
